@@ -1,0 +1,446 @@
+// index.js
+require('dotenv').config();
+const { Client, GatewayIntentBits, Partials, Collection, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder, ModalBuilder, TextInputBuilder, TextInputStyle, PermissionsBitField, EmbedBuilder, REST, Routes } = require('discord.js');
+const { DisTube } = require('distube');
+const { YtDlpPlugin } = require('@distube/yt-dlp'); // optional if installed
+const fs = require('fs');
+const path = require('path');
+
+const TOKEN = process.env.TOKEN;
+const CLIENT_ID = process.env.CLIENT_ID;
+const GUILD_ID = process.env.GUILD_ID || null;
+const PREFIX = process.env.PREFIX || '!';
+
+if (!TOKEN || !CLIENT_ID) {
+  console.error('Set TOKEN and CLIENT_ID in .env');
+  process.exit(1);
+}
+
+// simple persistent json storage
+const DB_PATH = path.join(__dirname, 'config.json');
+let DB = {};
+try {
+  DB = JSON.parse(fs.readFileSync(DB_PATH, 'utf8') || '{}');
+} catch (e) {
+  DB = {};
+}
+
+function saveDB() {
+  fs.writeFileSync(DB_PATH, JSON.stringify(DB, null, 2));
+}
+
+// create client
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildVoiceStates,
+    GatewayIntentBits.GuildMessageReactions,
+  ],
+  partials: [Partials.Channel, Partials.Message, Partials.GuildMember]
+});
+
+client.commands = new Collection();
+
+// Distube for music
+const distube = new DisTube(client, {
+  leaveOnEmpty: true,
+  leaveOnFinish: false,
+  leaveOnStop: true,
+  emitNewSongOnly: true,
+  plugins: [ new YtDlpPlugin() ] // optional: remove if not installed
+});
+
+// helper
+function sendError(channel, text) {
+  channel.send({ embeds: [new EmbedBuilder().setTitle('Error').setDescription(text).setColor(0xff0000)] }).catch(()=>{});
+}
+
+// ---------- Register a basic slash command set (ticket panel + embed + say + join/leave + music play) ----------
+const rest = new REST({ version: '10' }).setToken(TOKEN);
+
+const slashCommands = [
+  {
+    name: 'ticketpanel',
+    description: 'Send ticket panel (admin)',
+  },
+  {
+    name: 'embed',
+    description: 'Send an embed (admin)',
+    options: [
+      { name: 'title', type: 3, description: 'Embed title', required: false },
+      { name: 'description', type: 3, description: 'Embed description', required: false }
+    ]
+  },
+  {
+    name: 'say',
+    description: 'Bot says message',
+    options: [{ name: 'text', type: 3, description: 'Message', required: true }]
+  },
+  {
+    name: 'join',
+    description: 'Bot join your voice channel'
+  },
+  {
+    name: 'leave',
+    description: 'Bot leave voice channel'
+  },
+  {
+    name: 'play',
+    description: 'Play music (URL or search)',
+    options: [{ name: 'query', type: 3, description: 'Song url or keywords', required: true }]
+  },
+  {
+    name: 'setwelcome',
+    description: 'Set welcome channel and message (admin)',
+    options: [
+      { name: 'channel', type: 7, description: 'Welcome channel', required: true },
+      { name: 'message', type: 3, description: 'Message (use {user} and {server})', required: true },
+      { name: 'image', type: 3, description: 'Optional image url', required: false }
+    ]
+  },
+  {
+    name: 'setstatus',
+    description: 'Set bot status (admin)',
+    options: [{ name: 'text', type: 3, description: 'Status text', required: true }]
+  }
+];
+
+(async () => {
+  try {
+    console.log('Registering slash commands...');
+    if (GUILD_ID) {
+      await rest.put(Routes.applicationGuildCommands(CLIENT_ID, GUILD_ID), { body: slashCommands });
+      console.log('Slash commands registered for guild', GUILD_ID);
+    } else {
+      await rest.put(Routes.applicationCommands(CLIENT_ID), { body: slashCommands });
+      console.log('Global slash commands registered (may take ~1 hour).');
+    }
+  } catch (err) {
+    console.error('Error registering slash commands:', err);
+  }
+})();
+
+// ---------- Event: ready ----------
+client.once('ready', () => {
+  console.log(Logged in as ${client.user.tag});
+  client.user.setActivity('Type . or use /commands');
+});
+
+// ---------- MessageCreate: handle prefix + auto-reply '.' ----------
+client.on('messageCreate', async (message) => {
+  if (message.author.bot) return;
+
+  // auto reply to single dot
+  if (message.content === '.') {
+    return message.channel.send('999 the best').catch(()=>{});
+  }
+
+  // PREFIX commands
+  if (!message.content.startsWith(PREFIX)) return;
+  const args = message.content.slice(PREFIX.length).trim().split(/ +/g);
+  const cmd = args.shift().toLowerCase();
+
+  // --- say (prefix) ---
+  if (cmd === 'say') {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageMessages)) return sendError(message.channel, 'لا تملك الصلاحية.');
+    const text = args.join(' ');
+    if (!text) return sendError(message.channel, 'اكتب رسالة ليرسلها البوت.');
+    return message.channel.send(text);
+  }
+
+  // --- embed (prefix) ---
+  if (cmd === 'embed') {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageMessages)) return sendError(message.channel, 'لا تملك الصلاحية.');
+    const [title, ...rest] = args;
+    const description = rest.join(' ') || ' ';
+    const emb = new EmbedBuilder().setTitle(title || '\u200b').setDescription(description).setFooter({text: By ${message.author.tag}});
+    return message.channel.send({ embeds: [emb] });
+  }
+
+  // --- join/leave ---
+  if (cmd === 'join') {
+    const vc = message.member.voice.channel;
+    if (!vc) return sendError(message.channel, 'أدخل في روم صوتي أولاً.');
+    try {
+      await vc.join();
+      return message.channel.send('Joined voice channel.');
+    } catch (e) {
+      return sendError(message.channel, 'خطأ عند الانضمام للصوت.');
+    }
+  }
+  if (cmd === 'leave') {
+    const vc = message.guild.members.me.voice.channel;
+    if (!vc) return sendError(message.channel, 'البوت ليس في روم صوتي.');
+    try {
+      await vc.leave();
+      return message.channel.send('Left voice channel.');
+    } catch (e) {
+      return sendError(message.channel, 'خطأ عند الخروج من الصوت.');
+    }
+  }
+
+  // --- userinfo ---
+  if (cmd === 'userinfo') {
+    const member = message.mentions.members.first() || message.member;
+    const emb = new EmbedBuilder()
+      .setTitle(User Info - ${member.user.tag})
+      .addFields(
+        { name: 'ID', value: member.id, inline: true },
+        { name: 'Joined', value: ${member.joinedAt}, inline: true },
+        { name: 'Created', value: ${member.user.createdAt}, inline: true }
+      ).setThumbnail(member.user.displayAvatarURL({ dynamic: true }));
+    return message.channel.send({ embeds: [emb] });
+  }
+
+  // --- serverinfo ---
+  if (cmd === 'serverinfo') {
+    const emb = new EmbedBuilder()
+      .setTitle(Server Info - ${message.guild.name})
+      .addFields(
+        { name: 'ID', value: message.guild.id, inline: true },
+        { name: 'Members', value: ${message.guild.memberCount}, inline: true },
+        { name: 'Created', value: ${message.guild.createdAt}, inline: true }
+      ).setThumbnail(message.guild.iconURL({ dynamic: true }));
+    return message.channel.send({ embeds: [emb] });
+  }
+
+  // --- ban/unban/kick ---
+  if (cmd === 'ban') {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.BanMembers)) return sendError(message.channel, 'لا تملك صلاحية الحظر.');
+    const m = message.mentions.members.first();
+    if (!m) return sendError(message.channel, 'منشن الشخص للحظر.');
+    const reason = args.slice(1).join(' ') || 'No reason';
+    try { await m.ban({ reason }); message.channel.send(Banned ${m.user.tag}); } catch (e) { sendError(message.channel, 'فشل الحظر.'); }
+  }
+  if (cmd === 'unban') {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.BanMembers)) return sendError(message.channel, 'لا تملك صلاحية.');
+    const id = args[0];
+    if (!id) return sendError(message.channel, 'ضع ID المستخدم.');
+    try { await message.guild.members.unban(id); message.channel.send(Unbanned ${id}); } catch (e) { sendError(message.channel, 'فشل فك الحظر. قد يكون ID خاطئ.'); }
+  }
+  if (cmd === 'kick') {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.KickMembers)) return sendError(message.channel, 'لا تملك صلاحية الطرد.');
+    const m = message.mentions.members.first();
+    if (!m) return sendError(message.channel, 'منشن الشخص للطرد.');
+    try { await m.kick(); message.channel.send(Kicked ${m.user.tag}); } catch (e) { sendError(message.channel, 'فشل الطرد.'); }
+  }
+
+  // --- move member between voice channels ---
+  if (cmd === 'move') {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.MoveMembers)) return sendError(message.channel, 'لا تملك صلاحية.');
+    const member = message.mentions.members.first();
+    const target = message.mentions.channels.first() || message.guild.channels.cache.get(args[1]) || null;
+    if (!member) return sendError(message.channel, 'منشن العضو لتحريكه.');
+    if (!target || target.type !== 2) return sendError(message.channel, 'حدد روم صوتي صحيح.');
+    try { await member.voice.setChannel(target); message.channel.send(Moved ${member.user.tag} to ${target.name}); } catch (e) { sendError(message.channel, 'فشل النقل.'); }
+  }
+
+  // --- clear messages ---
+  if (cmd === 'clear') {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageMessages)) return sendError(message.channel, 'لا تملك صلاحية.');
+    const count = parseInt(args[0], 10);
+    if (isNaN(count) || count < 1 || count > 100) return sendError(message.channel, 'ضع رقم بين 1 و 100.');
+    try { await message.channel.bulkDelete(count, true); message.channel.send(Deleted ${count} messages.).then(m => setTimeout(()=>m.delete().catch(()=>{}), 3000)); } catch (e) { sendError(message.channel, 'فشل الحذف.'); }
+  }
+
+  // --- lock channel ---
+  if (cmd === 'lock') {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageChannels)) return sendError(message.channel, 'لا تملك صلاحية.');
+    try {
+      await message.channel.permissionOverwrites.edit(message.guild.roles.everyone, { SendMessages: false });
+      return message.channel.send('Channel locked.');
+    } catch (e) { return sendError(message.channel, 'فشل قفل الروم.'); }
+  }
+
+  // --- files command (prefix) create embed with button link ---
+  if (cmd === 'files') {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageMessages)) return sendError(message.channel, 'لا تملك صلاحية.');
+    const fileLink = args[0];
+    if (!fileLink) return sendError(message.channel, 'ضع رابط الملف.');
+    const emb = new EmbedBuilder().setTitle('File').setDescription(args.slice(1).join(' ') || '\u200b');
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setLabel('Download File').setURL(fileLink).setStyle(ButtonStyle.Link)
+    );
+    return message.channel.send({ embeds: [emb], components: [row] });
+  }
+
+  // --- giveaway (starter) ---
+  if (cmd === 'giveaway') {
+    if (!message.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) return sendError(message.channel, 'لا تملك صلاحية.');
+    // usage: !giveaway 1m Prize name here
+    const raw = args[0];
+    const timeMs = parseTime(raw);
+    if (!timeMs) return sendError(message.channel, 'ضع مدة صحيحة (مثال 1m أو 30s).');
+    const prize = args.slice(1).join(' ') || 'Prize';
+    const emb = new EmbedBuilder().setTitle('Giveaway').setDescription(Prize: **${prize}**\nClick Enter to participate!\nEnds in ${raw});
+    const row = new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId('gw_enter').setLabel('Enter').setStyle(ButtonStyle.Primary),
+      new ButtonBuilder().setCustomId('gw_pick').setLabel('Pick Winner (admin)').setStyle(ButtonStyle.Success)
+    );
+    const msg = await message.channel.send({ embeds: [emb], components: [row] });
+    // store participants in memory on message id
+    DB.giveaways = DB.giveaways || {};
+    DB.giveaways[msg.id] = { prize, endsAt: Date.now()+timeMs, entries: [] };
+    saveDB();
+    // schedule end
+    setTimeout(async () => {
+      const g = DB.giveaways && DB.giveaways[msg.id];
+      if (!g) return;
+      const channel = await client.channels.fetch(message.channel.id).catch(()=>null);
+      if (!channel) return;
+      const entries = g.entries || [];
+      if (entries.length === 0) {
+        channel.send(Giveaway for **${g.prize}** ended. No participants.);
+      } else {
+        const winnerId = entries[Math.floor(Math.random()*entries.length)];
+        channel.send(🎉 Giveaway ended! Winner: <@${winnerId}> — Prize: **${g.prize}**);
+      }
+      delete DB.giveaways[msg.id]; saveDB();
+    }, timeMs);
+  }
+
+  // --- music play (prefix) ---
+  if (cmd === 'play') {
+    const query = args.join(' ');
+    if (!query) return sendError(message.channel, 'ضع رابط او اسم الأغنية.');
+    try {
+      await distube.play(message.member.voice.channel, query, { textChannel: message.channel, member: message.member });
+    } catch (e) { sendError(message.channel, 'خطأ بتشغيل الموسيقى.'); }
+  }
+
+}); // end messageCreate
+
+// ---------- interactionCreate: buttons, modals, slash handlers ----------
+client.on('interactionCreate', async (interaction) => {
+  if (interaction.isChatInputCommand()) {
+    const { commandName } = interaction;
+    // --- ticketpanel ---
+    if (commandName === 'ticketpanel') {
+      if (!interaction.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) return interaction.reply({ content: 'لا تملك صلاحية.', ephemeral: true });
+      const select = new StringSelectMenuBuilder()
+        .setCustomId('ticket_select')
+        .setPlaceholder('Open a ticket')
+        .addOptions([
+          { label: 'Need Help', value: 'need_help', description: 'Get support' },
+          { label: 'Support', value: 'support', description: 'Support request' },
+          { label: 'Ticket', value: 'ticket', description: 'Other ticket' },
+        ]);
+      const row = new ActionRowBuilder().addComponents(select);
+      return interaction.reply({ content: 'Ticket panel created.', ephemeral: true }).then(()=>{
+        interaction.channel.send({ embeds: [ new EmbedBuilder().setTitle('Open Ticket').setDescription('اختر نوع التذكرة من القايمة') ], components: [row] });
+      });
+    }
+
+    // --- embed slash ---
+    if (commandName === 'embed') {
+      if (!interaction.member.permissions.has(PermissionsBitField.Flags.ManageMessages)) return interaction.reply({ content: 'لا تملك صلاحية.', ephemeral: true });
+      const title = interaction.options.getString('title') || '\u200b';
+      const desc = interaction.options.getString('description') || '\u200b';
+      const emb = new EmbedBuilder().setTitle(title).setDescription(desc);
+      return interaction.reply({ embeds: [emb] });
+    }
+
+    // --- say ---
+    if (commandName === 'say') {
+      if (!interaction.member.permissions.has(PermissionsBitField.Flags.ManageMessages)) return interaction.reply({ content: 'لا تملك صلاحية.', ephemeral: true });
+      const text = interaction.options.getString('text');
+      await interaction.reply({ content: '✅ Sent.', ephemeral: true });
+      return interaction.channel.send(text);
+    }
+
+    // --- join ---
+    if (commandName === 'join') {
+      const vc = interaction.member.voice.channel;
+      if (!vc) return interaction.reply({ content: 'ادخل روم صوتي أولاً.', ephemeral: true });
+      try { await vc.join(); return interaction.reply({ content: 'Joined voice.' , ephemeral: true }); } catch (e) { return interaction.reply({ content: 'خطأ.' , ephemeral: true }); }
+    }
+
+    // --- leave ---
+    if (commandName === 'leave') {
+      const vc = interaction.guild.members.me.voice.channel;
+      if (!vc) return interaction.reply({ content: 'البوت ليس في روم صوتي.', ephemeral: true });
+      try { await vc.leave(); return interaction.reply({ content: 'Left voice.' , ephemeral: true }); } catch (e) { return interaction.reply({ content: 'خطأ.' , ephemeral: true }); }
+    }
+
+    // --- play (slash) ---
+    if (commandName === 'play') {
+      const q = interaction.options.getString('query');
+      const vc = interaction.member.voice.channel;
+      if (!vc) return interaction.reply({ content: 'ادخل روم صوتي اولاً.', ephemeral: true });
+      await interaction.deferReply();
+      try {
+        await distube.play(vc, q, { textChannel: interaction.channel, member: interaction.member });
+        return interaction.editReply('Added to queue.');
+      } catch (e) { return interaction.editReply('Failed to play.'); }
+    }
+
+    // --- setwelcome ---
+    if (commandName === 'setwelcome') {
+      if (!interaction.member.permissions.has(PermissionsBitField.Flags.Administrator)) return interaction.reply({ content: 'لا تملك صلاحية.' , ephemeral: true });
+      const channel = interaction.options.getChannel('channel');
+      const messageStr = interaction.options.getString('message');
+      const image = interaction.options.getString('image') || null;
+      DB.welcome = DB.welcome || {};
+      DB.welcome[interaction.guildId] = { channel: channel.id, message: messageStr, image };
+      saveDB();
+      return interaction.reply({ content: 'Welcome set!', ephemeral: true });
+    }
+
+    // --- setstatus ---
+    if (commandName === 'setstatus') {
+      if (!interaction.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) return interaction.reply({ content: 'لا تملك صلاحية.', ephemeral: true });
+      const text = interaction.options.getString('text');
+      client.user.setActivity(text).catch(()=>{});
+      return interaction.reply({ content: 'Status updated.', ephemeral: true });
+    }
+
+  } // end slash
+
+  // select menus (ticket)
+  if (interaction.isStringSelectMenu()) {
+    if (interaction.customId === 'ticket_select') {
+      const value = interaction.values[0];
+      // create a ticket channel
+      const guild = interaction.guild;
+      const baseName = ticket-${interaction.user.username.toLowerCase().replace(/[^a-z0-9]/g,'')};
+      let name = baseName;
+      let i = 1;
+      while (guild.channels.cache.find(c => c.name === name)) { name = baseName + i; i++; }
+      try {
+        const channel = await guild.channels.create({ name, type: 0, permissionOverwrites: [
+          { id: guild.roles.everyone.id, deny: [PermissionsBitField.Flags.ViewChannel] },
+          { id: interaction.user.id, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages, PermissionsBitField.Flags.AttachFiles] }
+        ]});
+        const row = new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId('ticket_close').setLabel('Close Ticket').setStyle(ButtonStyle.Danger),
+          new ButtonBuilder().setCustomId('ticket_rename').setLabel('Edit Name').setStyle(ButtonStyle.Secondary),
+          new ButtonBuilder().setCustomId('ticket_needhelp').setLabel('Need Help').setStyle(ButtonStyle.Primary)
+        );
+        await channel.send({ content: <@${interaction.user.id}> created ticket: ${value}, embeds: [ new EmbedBuilder().setTitle('Ticket').setDescription('Use buttons below') ], components: [row] });
+        await interaction.reply({ content: Ticket created: ${channel}, ephemeral: true });
+      } catch (e) {
+        console.error(e);
+        interaction.reply({ content: 'Failed to create ticket.', ephemeral: true });
+      }
+    }
+  }
+
+  // buttons
+  if (interaction.isButton()) {
+    const id = interaction.customId;
+    // giveaway enter/pick
+    if (id === 'gw_enter') {
+      const msgId = interaction.message.id;
+      DB.giveaways = DB.giveaways || {};
+      if (!DB.giveaways[msgId]) return interaction.reply({ content: 'This giveaway not valid.', ephemeral: true });
+      const g = DB.giveaways[msgId];
+      if (!g.entries.includes(interaction.user.id)) g.entries.push(interaction.user.id);
+      saveDB();
+      return interaction.reply({ content: 'You entered the giveaway!', ephemeral: true });
+    }
+    if (id === 'gw_pick') {
+      // only admin
+      if (!interaction.member.permissions.has(PermissionsBitField.Flags.ManageGuild)) return interaction.reply({ content: 'No permissi
